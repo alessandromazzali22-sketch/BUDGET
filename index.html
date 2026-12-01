@@ -790,6 +790,11 @@ header.top { display: block; margin: 6px 0 16px; }
         <label for="fDesc">Cosa? <span class="muted">(facoltativo)</span></label>
         <input type="text" id="fDesc" maxlength="120" placeholder="es. pizza, benzina, farmacia…" autocomplete="off" enterkeyhint="next">
       </div>
+      <div class="field" id="goalPayField" hidden>
+        <label for="fGoal">Pagata da un obiettivo</label>
+        <select id="fGoal"><option value="">No, dal budget del mese</option></select>
+        <div class="hint" id="goalPayHint"></div>
+      </div>
       <div class="field">
         <label id="catGridLabel">Categoria</label><span class="suggest" id="catSuggest" hidden>✨ scelta dalla descrizione</span>
         <div class="cat-grid" id="catGrid" role="group" aria-labelledby="catGridLabel"></div>
@@ -825,6 +830,7 @@ header.top { display: block; margin: 6px 0 16px; }
         <div class="field"><label for="gDeadline">Entro il mese (facoltativo)</label><input type="month" id="gDeadline"></div>
         <div class="field" id="gStartField"><label for="gStart">Già accantonato (€)</label><input type="text" id="gStart" inputmode="decimal" autocomplete="off" placeholder="0,00"><div class="err" id="eGStart"></div></div>
       </div>
+      <label class="check" style="display:flex;gap:8px;align-items:center;margin:4px 0 12px"><input type="checkbox" id="gAuto"> Accantona la quota in automatico il 1° di ogni mese</label>
       <div class="btn-row"><button type="submit" class="primary" id="goalSubmit" style="flex:1">Crea obiettivo</button></div>
     </form>
   </div>
@@ -923,7 +929,7 @@ header.top { display: block; margin: 6px 0 16px; }
 /* ==========================================================================
    1. COSTANTI E UTILITÀ
    ========================================================================== */
-const APP_VERSION = "5.2.1";
+const APP_VERSION = "5.3.0";
 const LOCAL_KEY = "budgetMensile.v1";
 /* Versione dello schema dei dati (indipendente dalla versione dell'app e dal nome della chiave).
    2 = stato senza numero di schema (fino alla v3.1.2); 3 = stesso contenuto, con schemaVersion e migrationLog;
@@ -949,6 +955,14 @@ const PLAN_GOALS = [
   { name: "Esame, albo e RC professionale", target: 125000 },
   { name: "Casa (costi iniziali)", target: 400000 }
 ];
+/** v5.3: fondi per le spese irregolari (revisione 01/12/2026). Importi in centesimi. */
+const SINKING_PLAN = [
+  { name: "Auto", target: 72000, monthly: 6000, start: 0 },
+  { name: "Regali", target: 48000, monthly: 4000, start: 15000 },
+  { name: "Vacanze", target: 180000, monthly: 15000, start: 60000 },
+  { name: "Abbigliamento", target: 60000, monthly: 5000, start: 0 }
+];
+const BIG_EXPENSE = 30000;   // sopra questa soglia la spesa dovrebbe uscire da un obiettivo
 const PALETTE_LIGHT = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#4a3aa7", "#e34948"];
 const PALETTE_DARK  = ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#008300", "#9085e9", "#e66767"];
 const OTHER_COLOR = "#898781";
@@ -1450,7 +1464,7 @@ function onRemote(snap) {
   if (!sync.outbox.length) sync.lastSync = Date.now();
   saveSync();
   if (changed) { const s = fromEntities(merged); if (s) { state = s; saveLocal(); } }
-  if (!cloud.firstDone) { cloud.firstDone = true; materializeRecurring(); }
+  if (!cloud.firstDone) { cloud.firstDone = true; materializeRecurring(); materializeGoals(); }
   render(); setSync();
   if (sync.outbox.length) scheduleFlush();
 }
@@ -1491,7 +1505,7 @@ async function initCloud() {
     cloud.coll = db.collection("data/users/" + id);
     subscribe();
   } catch (e) {
-    cloud.enabled = false; setSync(); materializeRecurring(); render();
+    cloud.enabled = false; setSync(); materializeRecurring(); materializeGoals(); render();
   }
 }
 
@@ -1536,6 +1550,33 @@ function materializeRecurring() {
   }
   if (changed) persist([...touched], true);
 }
+/** v5.3: quote automatiche degli obiettivi, il 1° di ogni mese da quando l'automatico è attivo; si fermano a obiettivo pieno. */
+function materializeGoals() {
+  const nowYm = monthOf(todayISO()); let changed = false;
+  for (const g of state.goals) {
+    if (!g.auto || !(g.monthly > 0) || !g.autoFrom) continue;
+    for (let ym = g.autoFrom; ym <= nowYm; ym = shiftMonth(ym, 1)) {
+      const id = `auto-${g.id}-${ym}`;
+      if (g.deposits.some((d) => d.id === id)) continue;
+      const room = g.target - goalStats(g).saved;
+      if (room <= 0) continue;
+      g.deposits.push({ id, date: `${ym}-01`, amount: Math.min(g.monthly, room), note: "Quota automatica" });
+      changed = true;
+    }
+  }
+  if (changed) persist();
+}
+function activateSinkingPlan() {
+  const ym = monthOf(todayISO()), today = todayISO();
+  for (const p of SINKING_PLAN) {
+    if (state.goals.some((g) => g.name.toLowerCase() === p.name.toLowerCase())) continue;
+    const g = { id: "g" + uid(), name: p.name, target: p.target, monthly: p.monthly, deadline: null, auto: true, autoFrom: ym, deposits: [] };
+    if (p.start > 0) g.deposits.push({ id: uid(), date: today, amount: p.start, note: "Saldo iniziale" });
+    state.goals.push(g);
+  }
+  persist(); materializeGoals(); render();
+  toast("info", "Piano accantonamenti attivo: le quote si versano da sole il 1° di ogni mese.", 6000);
+}
 /** Ricorrenti del mese corrente non ancora arrivati. */
 function upcomingRecurring(ym) {
   const today = todayISO();
@@ -1561,13 +1602,16 @@ function computeSummary(ym) {
   const catBudgetSum = rows.reduce((s, r) => s + r.budget, 0);
   const totalBudget = b.total != null && b.total > 0 ? b.total : catBudgetSum;
   const totalSpent = list.reduce((s, e) => s + e.amount, 0) - refunded;
-  const totalPct = totalBudget > 0 ? (totalSpent / totalBudget) * 100 : null;
+  // v5.3: le spese pagate da un obiettivo restano nella spesa del mese ma non consumano il budget
+  const goalFunded = list.filter((e) => e.goalId && state.goals.some((g) => g.id === e.goalId)).reduce((s, e) => s + e.amount, 0);
+  const budgetSpent = totalSpent - goalFunded;
+  const totalPct = totalBudget > 0 ? (budgetSpent / totalBudget) * 100 : null;
   const income = incs.reduce((s, e) => s + e.amount, 0);
   const familyIncome = incs.filter((e) => srcById(e.sourceId)?.family).reduce((s, e) => s + e.amount, 0);
   const goalDeposits = state.goals.reduce((s, g) => s + g.deposits.filter((d) => monthOf(d.date) === ym).reduce((a, d) => a + d.amount, 0), 0);
   const invested = state.transfers.filter((t) => monthOf(t.date) === ym).reduce((a, t) => a + (t.dir === "out" ? -t.amount : t.amount), 0);
   return { budget: b, rows, list, incs, refunded, catBudgetSum, totalSpent, income, familyIncome, ownIncome: income - familyIncome, goalDeposits, invested,
-    total: { budget: totalBudget, spent: totalSpent, left: totalBudget - totalSpent, pct: totalPct, level: levelOf(totalPct), fromCats: !(b.total > 0) } };
+    goalFunded, total: { budget: totalBudget, spent: totalSpent, budgetSpent, left: totalBudget - budgetSpent, pct: totalPct, level: levelOf(totalPct), fromCats: !(b.total > 0) } };
 }
 /** "Puoi spendere oggi": residuo del budget meno spese ricorrenti in arrivo, diviso i giorni rimasti (oggi compreso). */
 function computeToday(sum, ym) {
@@ -1602,8 +1646,9 @@ function forecastHtml(f) {
     + (f.saved > 0 ? `<div class="r"><span class="fc-l">di cui liberi</span><span class="fc-v2 num ${f.free < 0 ? "neg" : ""}">${fmtEur(f.free)}</span></div>` : "")
     + `</div><div class="fc-d">${parts.join(", ")}${f.hasBudget ? "" : " (nessun budget impostato: contano solo i ricorrenti)"}.</div>`;
 }
+const goalSpent = (g) => state.expenses.filter((e) => e.goalId === g.id).reduce((s, e) => s + e.amount, 0);
 function goalStats(g) {
-  const saved = g.deposits.reduce((s, d) => s + d.amount, 0);
+  const saved = g.deposits.reduce((s, d) => s + d.amount, 0) - goalSpent(g);
   const left = Math.max(g.target - saved, 0), pct = g.target > 0 ? Math.min(saved / g.target * 100, 100) : 0;
   const nowYm = monthOf(todayISO());
   let eta = null, needed = null;
@@ -1619,7 +1664,7 @@ function computeAlerts(sum) {
   const out = [];
   const push = (key, name, r) => {
     if (r.level === "warn") out.push({ key, sev: "warn", name, pct: r.pct, over: 0, left: r.left });
-    if (r.level === "full" || r.level === "over") out.push({ key, sev: "over", name, pct: r.pct, over: r.spent - r.budget, left: r.left });
+    if (r.level === "full" || r.level === "over") out.push({ key, sev: "over", name, pct: r.pct, over: -r.left, left: r.left });
   };
   push("__total__", "Budget totale", sum.total);
   for (const r of sum.rows) push(r.cat.id, r.cat.name, r);
@@ -1725,7 +1770,7 @@ function renderMonth(sum) {
   bar.className = "bar big " + barClass(t.level);
   bar.setAttribute("aria-valuenow", t.pct == null ? 0 : Math.round(t.pct));
   bar.firstElementChild.style.width = (t.pct == null ? 0 : Math.min(t.pct, 100)) + "%";
-  $("kpiPct").innerHTML = t.pct == null ? "" : `<span>Speso <strong class="num">${fmtEur(t.spent)}</strong> di ${fmtEur(t.budget)}</span><span class="num ${t.left < 0 ? "neg" : ""}">${t.left >= 0 ? "restano " + fmtEur(t.left) : "oltre di " + fmtEur(-t.left)}</span>`;
+  $("kpiPct").innerHTML = t.pct == null ? "" : `<span>Speso <strong class="num">${fmtEur(t.budgetSpent)}</strong> di ${fmtEur(t.budget)}${sum.goalFunded ? ` <span class="muted">(+${fmtEur(sum.goalFunded)} dagli obiettivi)</span>` : ""}</span><span class="num ${t.left < 0 ? "neg" : ""}">${t.left >= 0 ? "restano " + fmtEur(t.left) : "oltre di " + fmtEur(-t.left)}</span>`;
   // anello: quanto resta del budget del mese
   const RING_C = 326.73, frac = t.budget > 0 ? (t.left < 0 ? 1 : Math.max(0, Math.min(1, t.left / t.budget))) : 0;   // oltre il budget: anello pieno in colore critico
   $("ringVal").setAttribute("stroke-dashoffset", String(RING_C * (1 - frac)));
@@ -1852,7 +1897,7 @@ function computeDays(ym, sum) {
     + upcomingRecurring(ym).filter((r) => r.type === "exp").reduce((a, r) => a + r.amount, 0);
   const daily = Math.max(0, Math.floor((budget - recurring) / dim));
   const byDay = {}, countDay = {};
-  sum.list.filter((e) => !e.recId).forEach((e) => { byDay[e.date] = (byDay[e.date] || 0) + e.amount; countDay[e.date] = (countDay[e.date] || 0) + 1; });
+  sum.list.filter((e) => !e.recId && !e.goalId).forEach((e) => { byDay[e.date] = (byDay[e.date] || 0) + e.amount; countDay[e.date] = (countDay[e.date] || 0) + 1; });
   const days = [];
   for (let d = 1; d <= dim; d++) {
     const iso = `${ym}-${pad(d)}`, spent = byDay[iso] || 0, future = iso > today;
@@ -1884,7 +1929,7 @@ function renderCalendar(sum) {
 function showDay(iso) {
   const [y, m, d] = iso.split("-").map(Number), daily = Number($("calGrid").dataset.daily || 0);
   const list = expensesOf(monthOf(iso)).filter((e) => e.date === iso);
-  const tot = list.filter((e) => !e.recId).reduce((a, e) => a + e.amount, 0);
+  const tot = list.filter((e) => !e.recId && !e.goalId).reduce((a, e) => a + e.amount, 0);
   const label = new Intl.DateTimeFormat("it-IT", { weekday: "long", day: "numeric", month: "long" }).format(new Date(y, m - 1, d));
   $("calInfo").innerHTML = `<strong>${label.charAt(0).toUpperCase() + label.slice(1)}</strong> · ${list.length ? `${fmtEur(tot)} in ${list.length} ${list.length === 1 ? "spesa" : "spese"}` : "nessuna spesa"}`
     + ` (quota ${fmtEur(daily)})` + (list.length ? "<br>" + list.slice(0, 4).map((e) => `${escapeHtml(catById(e.catId)?.icon || "")} ${escapeHtml(cleanDesc(e.desc) || catById(e.catId)?.name || "")} ${fmtEur(e.amount)}`).join(" · ") : "");
@@ -1951,7 +1996,8 @@ function renderGoals() {
     ? `Accantonato ${fmtEur(totSaved)} su ${fmtEur(totTarget)} · versamenti mensili previsti ${fmtEur(monthly)}`
     : "Separa i risparmi per scopo: per ogni obiettivo vedi quanto manca e quando lo raggiungi al ritmo previsto.";
   const missing = PLAN_GOALS.map((p, i) => ({ ...p, i })).filter((p) => !goals.some((g) => g.name.toLowerCase() === p.name.toLowerCase()));
-  $("goalSuggest").innerHTML = missing.length ? `<span class="small muted">Dal tuo piano:</span>` + missing.map((p) => `<button class="chip" data-plan="${p.i}">+ ${escapeHtml(p.name)} · ${fmtEur(p.target)}</button>`).join("") : "";
+  const planMissing = SINKING_PLAN.filter((p) => !goals.some((g) => g.name.toLowerCase() === p.name.toLowerCase()));
+  $("goalSuggest").innerHTML = (planMissing.length ? `<button class="chip" id="sinkPlan">+ Piano accantonamenti: ${planMissing.map((p) => p.name).join(", ")} · ${fmtEur(planMissing.reduce((a, p) => a + p.monthly, 0))}/mese</button>` : "") + (missing.length ? `<span class="small muted">Dal tuo piano:</span>` + missing.map((p) => `<button class="chip" data-plan="${p.i}">+ ${escapeHtml(p.name)} · ${fmtEur(p.target)}</button>`).join("") : "");
   $("goalList").innerHTML = goals.map((g) => {
     const st = goalStats(g), lines = [];
     if (st.done) lines.push("✅ Obiettivo raggiunto.");
@@ -1960,6 +2006,8 @@ function renderGoals() {
       lines.push(st.eta ? `Con ${fmtEur(g.monthly)} al mese lo raggiungi a <strong>${monthLabel(st.eta).toLowerCase()}</strong>.` : "Imposta un versamento mensile per vedere la data prevista.");
       if (g.deadline) lines.push(st.needed != null ? `Per arrivarci entro ${monthLabel(g.deadline).toLowerCase()} servono ${fmtEur(st.needed)} al mese.` : `La scadenza di ${monthLabel(g.deadline).toLowerCase()} è passata.`);
     }
+    if (g.auto && g.monthly > 0) lines.push(`Quota automatica di ${fmtEur(g.monthly)} il 1° del mese.`);
+    const spentG = goalSpent(g); if (spentG) lines.push(`Speso da qui: ${fmtEur(spentG)}.`);
     const last = g.deposits.slice().sort((a, b) => b.date.localeCompare(a.date))[0];
     if (last) lines.push(`Ultimo movimento: ${fmtDate(last.date)} (${fmtSigned(last.amount)}).`);
     return `<article class="card goal" data-goal="${g.id}">
@@ -2396,6 +2444,7 @@ function openSheet(kind = "exp", item = null) {
   sheet.kind = item ? item.kind : kind; sheet.editing = item ? item.id : null;
   sheet.refId = item ? (item.kind === "exp" || item.kind === "ref" ? item.catId : item.kind === "inv" ? item.dir : item.sourceId) : null;
   sheet.manual = !!item; sheet.auto = false;
+  sheet.goalId = item && item.kind === "exp" ? item.goalId || null : null;
   $("fAmount").value = item ? centsToInput(item.amount) : "";
   $("fDate").value = item ? item.date : todayISO();   // v5.2: sempre oggi, anche se si sta guardando un altro mese
   updateDateHint(); updateCalc();
@@ -2428,6 +2477,15 @@ function renderSheet() {
   $("catSuggest").hidden = !(sheet.auto && sheet.refId);
   $("invHint").hidden = !isInv;
   $("refHint").hidden = !isRef;
+  const showGoal = isExp && state.goals.length > 0;
+  $("goalPayField").hidden = !showGoal;
+  if (showGoal) {
+    const keep = sheet.goalId && state.goals.some((g) => g.id === sheet.goalId) ? sheet.goalId : "";
+    $("fGoal").innerHTML = `<option value="">No, dal budget del mese</option>` + state.goals.map((g) => {
+      const bal = goalStats(g).saved + (sheet.editing && sheet.goalId === g.id ? (state.expenses.find((e) => e.id === sheet.editing) || {}).amount || 0 : 0);
+      return `<option value="${g.id}">${escapeHtml(g.name)} · disponibili ${fmtEur(bal)}</option>`; }).join("");
+    $("fGoal").value = keep;
+  }
 }
 
 /* --- Inserimento lampo ---
@@ -2517,6 +2575,15 @@ function saveMove(ev) {
       return;
     }
   }
+  const goalId = isExp && !$("goalPayField").hidden && $("fGoal").value ? $("fGoal").value : null;
+  if (isExp && !ev.bigChecked) {
+    const g = goalId ? state.goals.find((x) => x.id === goalId) : null;
+    const bal = g ? goalStats(g).saved + (sheet.editing && sheet.goalId === goalId ? (state.expenses.find((e) => e.id === sheet.editing) || {}).amount || 0 : 0) : 0;
+    const oldAmt = sheet.editing ? (state.expenses.find((e) => e.id === sheet.editing) || {}).amount || 0 : 0;
+    const msg = g && amount > bal && !(sheet.editing && sheet.goalId === goalId && amount <= oldAmt) ? `L'obiettivo "${g.name}" ha ${fmtEur(Math.max(0, bal))}: la spesa di ${fmtEur(amount)} lo manda in negativo di ${fmtEur(amount - bal)}. La differenza esce dalla liquidità libera. Registrare comunque?`
+      : !g && amount >= BIG_EXPENSE && !(sheet.editing && amount <= ((state.expenses.find((e) => e.id === sheet.editing) || {}).amount || 0)) ? `Spesa di ${fmtEur(amount)} senza un obiettivo che la copra. Le spese sopra ${fmtEur(BIG_EXPENSE)} dovrebbero uscire da un fondo già accantonato${state.goals.length ? ": puoi sceglierlo in \"Pagata da un obiettivo\"" : ""}. Registrarla comunque dal budget del mese?` : null;
+    if (msg) { askConfirm(msg, "Registra comunque").then((ok) => { if (ok) saveMove({ preventDefault() {}, refChecked: true, bigChecked: true }); }); return; }
+  }
   const ym = monthOf(date), months = [ym];
   const before = computeAlerts(computeSummary(ym));
   const v = { date, amount, desc: $("fDesc").value.trim() };
@@ -2536,6 +2603,7 @@ function saveMove(ev) {
     if (old.ts != null) upd.ts = old.ts;
     // v4: anche sottocategoria e origine del record restano quelle originali
     for (const k of ["tag", "origin", "fromIncome"]) if (old[k] != null) upd[k] = old[k];
+    if (goalId && sheet.kind === "exp") upd.goalId = goalId;
     list.push(upd);
     const undoMonths = [...new Set([monthOf(before.date), monthOf(upd.date)])];
     toast("info", "Movimento aggiornato.", 8000, { label: "Annulla", fn: () => {
@@ -2543,7 +2611,7 @@ function saveMove(ev) {
       list.splice(i, 1); oldList.push(before); persist(undoMonths, false); render(); toast("info", "Modifica annullata.", 2500);
     } });
   } else {
-    list.push({ id: uid(), ...v, ...refField, ts: Date.now() });
+    list.push({ id: uid(), ...v, ...refField, ...(goalId ? { goalId } : {}), ts: Date.now() });
   }
   persist([...new Set(months)], false);
   if (!sheet.editing) {
@@ -2648,6 +2716,7 @@ function openGoal(g = null, preset = null) {
   $("gMonthly").value = g && g.monthly ? centsToInput(g.monthly) : "";
   $("gDeadline").value = g && g.deadline ? g.deadline : "";
   $("gStart").value = ""; $("gStartField").hidden = !!g;
+  $("gAuto").checked = g ? !!g.auto : true;
   ["eGName", "eGTarget", "eGMonthly", "eGStart"].forEach((id) => $(id).textContent = "");
   $("goalSheet").hidden = false; focusLater("gName");
 }
@@ -2664,13 +2733,14 @@ function saveGoal(ev) {
   setErr("eGMonthly", monthly == null ? "Importo non valido." : "");
   setErr("eGStart", start == null ? "Importo non valido." : "");
   if (!ok) return;
-  if (goalEditing) Object.assign(state.goals.find((g) => g.id === goalEditing), { name, target, monthly, deadline });
+  const auto = $("gAuto").checked;
+  if (goalEditing) { const g = state.goals.find((x) => x.id === goalEditing); Object.assign(g, { name, target, monthly, deadline, auto }); if (auto && !g.autoFrom) g.autoFrom = shiftMonth(monthOf(todayISO()), 1); }
   else {
-    const g = { id: "g" + uid(), name, target, monthly, deadline, deposits: [] };
+    const g = { id: "g" + uid(), name, target, monthly, deadline, auto, autoFrom: auto ? shiftMonth(monthOf(todayISO()), 1) : null, deposits: [] };
     if (start > 0) g.deposits.push({ id: uid(), date: todayISO(), amount: start, note: "Saldo iniziale" });
     state.goals.push(g);
   }
-  persist(); $("goalSheet").hidden = true; render();
+  persist(); materializeGoals(); $("goalSheet").hidden = true; render();
 }
 function openDeposit(goalId, sign) {
   const g = state.goals.find((x) => x.id === goalId); depCtx = { goalId, sign };
@@ -2738,7 +2808,7 @@ function saveRec(ev) {
   if (recEditing) Object.assign(state.recurring.find((r) => r.id === recEditing), data);
   else state.recurring.push({ id: "r" + uid(), ...data });
   $("recSheet").hidden = true;
-  persist(); materializeRecurring(); render();
+  persist(); materializeRecurring(); materializeGoals(); render();
   toast("info", wasEditing ? "Ricorrente aggiornato: vale per i prossimi movimenti." : "Ricorrente salvato. Le occorrenze già scadute del periodo sono state registrate.", 4500);
 }
 async function deleteRec(id) {
@@ -3101,7 +3171,7 @@ function bindEvents() {
 
   // Obiettivi
   $("newGoalBtn").addEventListener("click", () => openGoal());
-  $("goalSuggest").addEventListener("click", (ev) => { const b = ev.target.closest("button[data-plan]"); if (b) openGoal(null, PLAN_GOALS[Number(b.dataset.plan)]); });
+  $("goalSuggest").addEventListener("click", (ev) => { if (ev.target.closest("#sinkPlan")) { activateSinkingPlan(); return; } const b = ev.target.closest("button[data-plan]"); if (b) openGoal(null, PLAN_GOALS[Number(b.dataset.plan)]); });
   $("goalClose").addEventListener("click", () => { $("goalSheet").hidden = true; });
   $("goalForm").addEventListener("submit", saveGoal);
   $("goalList").addEventListener("click", (ev) => {
@@ -3188,8 +3258,8 @@ function bindEvents() {
     const nowYm = monthOf(todayISO());
     if (nowYm !== lastSeenMonth && currentMonth === lastSeenMonth) currentMonth = nowYm;
     lastSeenMonth = nowYm;
-    if (cloud.enabled && cloud.coll) refreshNow().then(() => { if (cloud.ready) { materializeRecurring(); render(); } });
-    else if (!cloud.enabled) { materializeRecurring(); render(); }
+    if (cloud.enabled && cloud.coll) refreshNow().then(() => { if (cloud.ready) { materializeRecurring(); materializeGoals(); render(); } });
+    else if (!cloud.enabled) { materializeRecurring(); materializeGoals(); render(); }
   });
   window.addEventListener("online", () => { if (cloud.coll) refreshNow(); });
   window.addEventListener("pageshow", (ev) => { if (ev.persisted && cloud.coll) refreshNow(); });
@@ -3202,7 +3272,7 @@ state = loadLocal();
 try { const t = localStorage.getItem(TAB_KEY); if (t && $("panel-" + t)) currentTab = t; } catch (e) { /* facoltativo */ }
 applyTheme();
 bindEvents();
-if (!cloud.enabled) materializeRecurring();
+if (!cloud.enabled) materializeRecurring(); materializeGoals();
 render();
 loadChartLib();
 initCloud();
