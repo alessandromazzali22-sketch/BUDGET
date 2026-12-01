@@ -923,7 +923,7 @@ header.top { display: block; margin: 6px 0 16px; }
 /* ==========================================================================
    1. COSTANTI E UTILITÀ
    ========================================================================== */
-const APP_VERSION = "5.2.0";
+const APP_VERSION = "5.2.1";
 const LOCAL_KEY = "budgetMensile.v1";
 /* Versione dello schema dei dati (indipendente dalla versione dell'app e dal nome della chiave).
    2 = stato senza numero di schema (fino alla v3.1.2); 3 = stesso contenuto, con schemaVersion e migrationLog;
@@ -1671,6 +1671,15 @@ function isDark() {
 }
 const palette = () => (isDark() ? PALETTE_DARK : PALETTE_LIGHT);
 const colorOf = (cat) => cat.colorIdx < 8 ? palette()[cat.colorIdx] : OTHER_COLOR;
+/** Colori del mese: le categorie oltre l'ottava prendono un colore libero tra quelli non usati dalle categorie presenti (in ordine di importo). */
+let monthColors = new Map();
+function buildMonthColors(cats) {
+  const pal = palette(), used = new Set(cats.filter((c) => c.colorIdx < 8).map((c) => c.colorIdx)), m = new Map();
+  const free = [0, 1, 2, 3, 4, 5, 6, 7].filter((i) => !used.has(i));
+  for (const c of cats) m.set(c.id, c.colorIdx < 8 ? pal[c.colorIdx] : (free.length ? pal[free.shift()] : OTHER_COLOR));
+  return m;
+}
+const monthColorOf = (cat) => monthColors.get(cat.id) || colorOf(cat);
 const barClass = (level) => level === "warn" ? "warn" : (level === "full" || level === "over") ? "over" : "";
 const barHtml = (pct, level, label, cls = "") => {
   const w = pct == null ? 0 : Math.min(pct, 100), now = pct == null ? 0 : Math.round(pct);
@@ -2260,8 +2269,10 @@ function renderAnalysis() {
     const now = spentIn(currentMonth, c.id), p = spentIn(prev, c.id), avg = Math.round(prev3.reduce((s, ym) => s + spentIn(ym, c.id), 0) / 3);
     return { c, now, p, avg, diff: now - avg };
   }).filter((l) => l.now || l.p || l.avg);
+  const pieCats = computeSummary(currentMonth).rows.filter((r) => r.spent > 0).sort((a, b) => b.spent - a.spent).map((r) => r.cat);
+  monthColors = buildMonthColors([...pieCats, ...lines.map((l) => l.c).filter((c) => !pieCats.includes(c))]);
   $("cmpBody").innerHTML = lines.length ? lines.map((l) => `<tr>
-      <td class="cat"><span class="dot" style="background:${colorOf(l.c)}"></span>${escapeHtml(l.c.name)}</td>
+      <td class="cat"><span class="dot" style="background:${monthColorOf(l.c)}"></span>${escapeHtml(l.c.name)}</td>
       <td class="r num" data-l="Questo mese">${fmtEur(l.now)}</td>
       <td class="r num" data-l="Mese prec.">${fmtEur(l.p)}</td>
       <td class="r num" data-l="Media 3 mesi">${fmtEur(l.avg)}</td>
@@ -2315,7 +2326,9 @@ function renderSettings(sum) {
 function chartColors() { const css = getComputedStyle(document.documentElement); return { ink: css.getPropertyValue("--text-2").trim(), surface: css.getPropertyValue("--surface").trim(), grid: css.getPropertyValue("--line").trim() }; }
 function renderPie(sum) {
   const slices = []; let other = 0;
-  for (const r of sum.rows) { if (r.spent <= 0) continue; if (r.cat.colorIdx < 8) slices.push({ label: r.cat.name, icon: r.cat.icon, value: r.spent, color: colorOf(r.cat) }); else other += r.spent; }
+  const pieRows = sum.rows.filter((r) => r.spent > 0).sort((a, b) => b.spent - a.spent);
+  monthColors = buildMonthColors(pieRows.map((r) => r.cat));
+  for (const r of pieRows) { const color = monthColorOf(r.cat); if (color !== OTHER_COLOR) slices.push({ label: r.cat.name, icon: r.cat.icon, value: r.spent, color }); else other += r.spent; }
   other += sum.list.filter((e) => !catById(e.catId)).reduce((s, e) => s + e.amount, 0);
   if (other > 0) slices.push({ label: "Altre categorie", value: other, color: OTHER_COLOR });
   const hasData = slices.length > 0;
@@ -2581,7 +2594,7 @@ function addCategory(name) {
   if (nameTaken(state.categories, name)) { $("eNewCat").textContent = "Esiste già una categoria con questo nome."; return; }
   $("eNewCat").textContent = "";
   state.categories.push({ id: "c" + uid(), name, colorIdx: state.nextColorIdx++, icon: iconFor(name, "🏷️") });
-  if (state.nextColorIdx > 8) toast("info", "Oltre l'ottava categoria il grafico raggruppa le nuove voci in \"Altre categorie\"; tabelle e avvisi restano separati.", 6000);
+  if (state.nextColorIdx > 8) toast("info", "Oltre l'ottava categoria i colori si riassegnano mese per mese; il grafico raggruppa in \"Altre categorie\" solo se in un mese ne usi più di otto.", 6000);
   $("newCat").value = ""; persist(); render();
 }
 function renameItem(list, id, name, input, what) {
